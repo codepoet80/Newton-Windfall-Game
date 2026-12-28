@@ -1,0 +1,776 @@
+// Windfall: an orchard matching game for the MessagePad 2000 and 2100.
+//
+// Swap neighbours to line up three or more of a kind and fill the baskets before
+// the swaps run out. The wind changes with each level, and whatever is loose falls
+// the way it blows. A line of four or more earns a gust, which clears a whole line.
+//
+// The board is an array of 64 kinds (nil = empty), row by row.
+
+DefConst('kSym, '|Windfall:codepoet80|);
+DefConst('kSounds, {pop: [kSoundPop0, kSoundPop1, kSoundPop2, kSoundPop3, kSoundPop4],
+	no: kSoundNo, gust: kSoundGust, win: kSoundWin, lose: kSoundLose});
+DefConst('kWinds, ["south", "west", "north", "east"]);	// the way things fall
+DefConst('kBig, {family: 'espy, face: kFaceBold, size: 18});
+DefConst('kMid, {family: 'espy, face: kFaceBold, size: 12});
+DefConst('kSmall, {family: 'espy, face: kFaceNormal, size: 10});
+
+SetPartFrameSlot('icon, IconFromText([
+	"..........######..........",
+	".......####....####.......",
+	".....###..........###.....",
+	"....##..............##....",
+	"...##....##..........##...",
+	"...#....####....##....#...",
+	"..##.....##....####...##..",
+	"..#.............##.....#..",
+	"..#....................#..",
+	"..##.....##...........##..",
+	"...##...####....##...##...",
+	"....###..##....####.##....",
+	"......####..##..#####.....",
+	".........#..##..#.........",
+	".........#..##..#.........",
+	".........#..##..#...##....",
+	".........#..##..#..####...",
+	"........##..##..##.####...",
+	"......###........##.##....",
+	"##########################"]));
+
+// ---------------------------------------------------------------- the board
+
+DefConst('kBoardTemplate, {
+	viewClass: clView,
+	preAllocatedContext: 'boardView,
+	viewFlags: vVisible + vClickable + vClipping,
+	viewFormat: vfFillWhite,
+	viewBounds: {left: 0, top: 0, right: 288, bottom: 288},
+	size: 36, tiles: nil, puffs: nil,
+	busy: nil, stage: nil, chain: 0, selected: nil, marks: nil, moves: nil,
+
+	viewSetupFormScript: func()
+		begin
+		local l := base.layout;
+		self.size := l.cell;
+		self.tiles := if l.cell = 36 then kTiles36 else kTiles32;
+		self.puffs := if l.cell = 36 then kPuffs36 else kPuffs32;
+		self.viewBounds := RelBounds(l.boardLeft, l.boardTop, l.cell * 8, l.cell * 8);
+		self.busy := nil; self.stage := nil; self.selected := nil;
+		end,
+
+	viewDrawScript: func()
+		begin
+		local b := base.game.board;
+		for i := 0 to 63 do self:DrawCell(b, i);
+		if selected then self:DrawRing(selected);
+		end,
+
+	DrawTile: func(kind, x, y)
+		if kind then :CopyBits(tiles[kind], x, y, modeCopy) else self:Blank(x, y, size, size),
+
+	Blank: func(x, y, w, h)
+		:DrawShape(MakeRect(x, y, x + w, y + h), {fillPattern: vfWhite, penPattern: vfNone}),
+
+	DrawCell: func(b, i) self:DrawTile(b[i], (i mod 8) * size, (i div 8) * size),
+
+	DrawRing: func(i)
+		begin
+		local x := (i mod 8) * size, y := (i div 8) * size;
+		:DrawShape(MakeRoundRect(x + 1, y + 1, x + size - 1, y + size - 1, 10), {penSize: 2, fillPattern: vfNone});
+		end,
+
+	Redraw1: func(i) self:DrawCell(base.game.board, i),
+	Ring: func(i) :DoDrawing('DrawRing, [i]),
+	Unring: func(i) :DoDrawing('Redraw1, [i]),
+
+	Select: func(i)
+		begin
+		if selected then self:Unring(selected);
+		self.selected := i;
+		if i then self:Ring(i);
+		end,
+
+	Wait: func(t0, n) while Ticks() - t0 < n do nil,
+
+	// ---- the pen: drag a piece towards its neighbour, or tap one and then the other
+
+	CellAt: func(x, y)
+		begin
+		local b := :GlobalBox();
+		local c := (x - b.left) div size, r := (y - b.top) div size;
+		if x < b.left or y < b.top or c > 7 or r > 7 then nil else r * 8 + c;
+		end,
+
+	Neighbours: func(a, b)
+		begin
+		local dc := Abs(a mod 8 - b mod 8), dr := Abs(a div 8 - b div 8);
+		dc + dr = 1;
+		end,
+
+	viewClickScript: func(unit)
+		begin
+		if busy or not base.game.playing then return true;
+		local x0 := GetPoint(firstX, unit), y0 := GetPoint(firstY, unit);
+		local from := self:CellAt(x0, y0), dest := nil, dx, dy;
+		if not from then return true;
+		if base.aiming then
+			begin
+			self:Blow(from);
+			return true;
+			end;
+		local old := selected;
+		self:Select(from);
+		while not dest and not StrokeDone(unit) do
+			begin
+			dx := GetPoint(finalX, unit) - x0; dy := GetPoint(finalY, unit) - y0;
+			dest := self:Toward(from, dx, dy);
+			end;
+		if not dest then
+			dest := self:Toward(from, GetPoint(finalX, unit) - x0, GetPoint(finalY, unit) - y0);
+		if dest then self:TrySwap(from, dest)
+		else if old = from then self:Select(nil)
+		else if old and self:Neighbours(old, from) then self:TrySwap(old, from);
+		true;
+		end,
+
+	Toward: func(from, dx, dy)
+		begin
+		local c := from mod 8, r := from div 8, far := size div 2;
+		if Abs(dx) < far and Abs(dy) < far then nil
+		else if Abs(dx) >= Abs(dy) then
+			begin
+			if dx > 0 then if c < 7 then from + 1 else nil
+			else if c > 0 then from - 1 else nil;
+			end
+		else if dy > 0 then if r < 7 then from + 8 else nil
+		else if r > 0 then from - 8 else nil;
+		end,
+
+	Exchange: func(a, b)
+		begin
+		local bd := base.game.board, t := bd[a];
+		bd[a] := bd[b]; bd[b] := t;
+		end,
+
+	TrySwap: func(a, b)
+		begin
+		self:Select(nil);
+		self:DoDrawing('SlidePair, [a, b]);
+		self:Exchange(a, b);
+		if self:LineAt(a) or self:LineAt(b) then
+			begin
+			base.game.swaps := base.game.swaps - 1;
+			base:UpdatePanel();
+			self:StartTurn('match);
+			end
+		else begin
+			base:Noise('no, 0);
+			self:DoDrawing('SlidePair, [a, b]);
+			self:Exchange(a, b);
+			end;
+		end,
+
+	// Two neighbours change places, in four steps.
+	SlidePair: func(a, b)
+		begin
+		local bd := base.game.board, ka := bd[a], kb := bd[b];
+		local ax := (a mod 8) * size, ay := (a div 8) * size, bx := (b mod 8) * size, by1 := (b div 8) * size;
+		local sx := (bx - ax) div 4, sy := (by1 - ay) div 4, t;
+		for i := 1 to 4 do
+			begin
+			t := Ticks();
+			self:DrawTile(kb, bx - i * sx, by1 - i * sy);
+			self:DrawTile(ka, ax + i * sx, ay + i * sy);
+			self:Wait(t, 2);
+			end;
+		self:DrawTile(kb, ax, ay);
+		end,
+
+	Blow: func(i)
+		begin
+		local g := base.game, m := Array(64, nil), step, at;
+		// the whole line along the wind
+		if g.wind mod 2 = 0 then begin at := i mod 8; step := 8; end
+		else begin at := (i div 8) * 8; step := 1; end;
+		for k := 0 to 7 do m[at + k * step] := true;
+		base:SetAiming(nil);
+		g.gusts := g.gusts - 1;
+		self.marks := m;
+		self:Select(nil);
+		base:Noise('gust, 0);
+		self:StartTurn('clear);
+		end,
+
+	// ---- one turn runs in stages from the idle script, so the Newton stays awake to the rest
+
+	StartTurn: func(what)
+		begin
+		self.busy := true; self.chain := 0; self.stage := what;
+		:SetupIdle(1);
+		end,
+
+	viewIdleScript: func()
+		begin
+		if stage = 'match then
+			begin
+			local longest := self:FindLines();
+			if longest = 0 then self.stage := 'settle
+			else begin
+				if longest > 3 and base.game.gusts < 3 then base.game.gusts := base.game.gusts + 1;
+				base:Noise('pop, Min(chain, 4));
+				self.stage := 'clear;
+				end;
+			end;
+		if stage = 'clear then
+			begin
+			self.chain := chain + 1;
+			self:Collect();
+			:DoDrawing('DrawPuffs, []);
+			base:UpdatePanel();
+			self.stage := 'fall;
+			return 1;
+			end;
+		if stage = 'fall then
+			begin
+			self:PlanFall();
+			:DoDrawing('DrawFall, []);
+			self.stage := 'match;
+			return 1;
+			end;
+		self.stage := nil;
+		self:Settle();
+		nil;
+		end,
+
+	Settle: func()
+		begin
+		self.busy := nil;
+		base:TurnOver();
+		if base.game.playing then self:EnsureMove();
+		end,
+
+	EnsureMove: func()
+		begin
+		if not self:FindMove() then
+			begin
+			base:Say("No swaps left to make: the wind mixes things up.");
+			self:Shuffle();
+			:Dirty();
+			end;
+		end,
+
+	// Mark every line of three or more in marks; the length of the longest, or 0.
+	FindLines: func()
+		begin
+		local b := base.game.board, m := Array(64, nil), longest := 0;
+		local i, k, run, step, last;
+		for way := 0 to 1 do
+			for line := 0 to 7 do
+				begin
+				if way = 0 then begin i := line * 8; step := 1; end
+				else begin i := line; step := 8; end;
+				last := nil; run := 0;
+				for n := 0 to 8 do
+					begin
+					k := if n < 8 then b[i] else nil;
+					if k and k = last then run := run + 1
+					else begin
+						if run >= 3 then
+							begin
+							for j := 1 to run do m[i - j * step] := true;
+							if run > longest then longest := run;
+							end;
+						last := k; run := 1;
+						end;
+					i := i + step;
+					end;
+				end;
+		self.marks := m;
+		longest;
+		end,
+
+	// Is cell i part of a line of three?
+	LineAt: func(i)
+		begin
+		local b := base.game.board, k := b[i], c := i mod 8, r := i div 8, n := 1, j;
+		j := c - 1; while j >= 0 and b[r * 8 + j] = k do begin n := n + 1; j := j - 1; end;
+		j := c + 1; while j <= 7 and b[r * 8 + j] = k do begin n := n + 1; j := j + 1; end;
+		if n >= 3 then return true;
+		n := 1;
+		j := i - 8; while j >= 0 and b[j] = k do begin n := n + 1; j := j - 8; end;
+		j := i + 8; while j <= 63 and b[j] = k do begin n := n + 1; j := j + 8; end;
+		n >= 3;
+		end,
+
+	// A swap that makes a line, as [from, to], or nil. Starts looking anywhere.
+	FindMove: func()
+		begin
+		local start := Random(0, 63), i, found := nil, n := 0, dest;
+		while not found and n < 128 do
+			begin
+			i := (start + n div 2) mod 64;
+			dest := if n mod 2 = 0 then (if i mod 8 < 7 then i + 1 else nil) else if i < 56 then i + 8 else nil;
+			if dest then
+				begin
+				self:Exchange(i, dest);
+				if self:LineAt(i) or self:LineAt(dest) then found := [i, dest];
+				self:Exchange(i, dest);
+				end;
+			n := n + 1;
+			end;
+		found;
+		end,
+
+	Shuffle: func()
+		begin
+		local g := base.game;
+		repeat
+			for i := 0 to 63 do
+				begin
+				g.board[i] := Random(0, g.kinds - 1);
+				while self:LineBefore(i) do g.board[i] := Random(0, g.kinds - 1);
+				end
+		until self:FindMove();
+		end,
+
+	// While filling the board in order: does cell i end a line of three?
+	LineBefore: func(i)
+		begin
+		local b := base.game.board, k := b[i];
+		(i mod 8 > 1 and b[i - 1] = k and b[i - 2] = k) or (i > 15 and b[i - 8] = k and b[i - 16] = k);
+		end,
+
+	// Marked pieces go to the baskets and the score.
+	Collect: func()
+		begin
+		local g := base.game, n := 0, k;
+		for i := 0 to 63 do
+			if marks[i] then
+				begin
+				k := g.board[i];
+				n := n + 1;
+				foreach t in g.goals do
+					if t.kind = k and t.left > 0 then t.left := t.left - 1;
+				g.board[i] := nil;
+				end;
+		g.score := g.score + n * 10 * chain;
+		end,
+
+	DrawPuffs: func()
+		begin
+		local t;
+		for p := 0 to 3 do
+			begin
+			t := Ticks();
+			for i := 0 to 63 do
+				if marks[i] then
+					if p < 3 then :CopyBits(puffs[p], (i mod 8) * size, (i div 8) * size, modeCopy)
+					else self:DrawTile(nil, (i mod 8) * size, (i div 8) * size);
+			self:Wait(t, 4);
+			end;
+		end,
+
+	// Close up each line along the wind and bring in new pieces upwind. moves gets
+	// [kind, place along the line, line, cells to travel], downwind pieces first.
+	PlanFall: func()
+		begin
+		local g := base.game, b := g.board, w := g.wind, list := [], dest, i, k;
+		for line := 0 to 7 do
+			begin
+			dest := 0;
+			for n := 0 to 7 do
+				begin
+				i := self:Place(w, line, n);
+				k := b[i];
+				if k then
+					begin
+					if n > dest then
+						begin
+						AddArraySlot(list, [k, dest, line, n - dest]);
+						b[self:Place(w, line, dest)] := k;
+						b[i] := nil;
+						end;
+					dest := dest + 1;
+					end;
+				end;
+			local gap := 8 - dest;
+			while dest < 8 do
+				begin
+				k := Random(0, g.kinds - 1);
+				b[self:Place(w, line, dest)] := k;
+				AddArraySlot(list, [k, dest, line, gap]);
+				dest := dest + 1;
+				end;
+			end;
+		self.moves := list;
+		end,
+
+	// The nth cell of a line, counted from the downwind side.
+	Place: func(w, line, n)
+		if w = 0 then (7 - n) * 8 + line
+		else if w = 1 then line * 8 + n
+		else if w = 2 then n * 8 + line
+		else line * 8 + 7 - n,
+
+	DrawFall: func()
+		begin
+		local w := base.game.wind, step := size div 3, far := 0, t, d, x, y, i, back;
+		// the unit vector pointing upwind
+		local ux := if w = 1 then 1 else if w = 3 then -1 else 0;
+		local uy := if w = 0 then -1 else if w = 2 then 1 else 0;
+		foreach m in moves do if m[3] > far then far := m[3];
+		for f := 1 to far * 3 + 1 do
+			begin
+			t := Ticks();
+			foreach m in moves do
+				begin
+				d := m[3] * size - f * step;
+				if d > -step then
+					begin
+					if d < 0 then d := 0;
+					i := self:Place(w, m[2], m[1]);
+					x := (i mod 8) * size + ux * d;
+					y := (i div 8) * size + uy * d;
+					if x > -size and x < 8 * size and y > -size and y < 8 * size then
+						begin
+						:CopyBits(tiles[m[0]], x, y, modeCopy);
+						// white out the strip it has just left
+						if uy < 0 then self:Blank(x, y - step, size, step)
+						else if uy > 0 then self:Blank(x, y + size, size, step)
+						else if ux > 0 then self:Blank(x + size, y, step, size)
+						else self:Blank(x - step, y, step, size);
+						end;
+					end;
+				end;
+			self:Wait(t, 2);
+			end;
+		end,
+
+	Hint: func()
+		begin
+		if busy or not base.game.playing then return nil;
+		self:Select(nil);
+		local m := self:FindMove();
+		if m then
+			for n := 1 to 3 do
+				begin
+				self:Ring(m[0]); self:Ring(m[1]); Sleep(12);
+				self:Unring(m[0]); self:Unring(m[1]); Sleep(8);
+				end;
+		end });
+
+// ---------------------------------------------------------------- score, baskets and wind
+
+DefConst('kPanelTemplate, {
+	viewClass: clView,
+	preAllocatedContext: 'panel,
+	viewFlags: vVisible + vReadOnly,
+	viewFormat: vfFillWhite,
+	viewBounds: {left: 0, top: 0, right: 10, bottom: 10},
+	viewSetupFormScript: func()
+		begin
+		local l := base.layout;
+		self.viewBounds := RelBounds(l.panelLeft, l.panelTop, l.panelWidth, l.panelHeight);
+		end,
+
+	Put: func(s, x, y, w, font, just)
+		:DrawShape(MakeText(s, x, y, x + w, y + font.size + 6), {font: font, justification: just}),
+
+	viewDrawScript: func()
+		begin
+		local g := base.game, l := base.layout, x, y;
+		if l.wide then
+			begin
+			self:Put("Level" && NumberStr(g.level), 0, 0, 90, kBig, 'left);
+			self:Put(NumberStr(g.score), 90, 0, l.panelWidth - 90, kBig, 'right);
+			self:Put(NumberStr(g.swaps) && "swaps left", 0, 28, 120, kMid, 'left);
+			x := 0; y := 54;
+			end
+		else begin
+			self:Put("Level" && NumberStr(g.level), 0, 0, 90, kBig, 'left);
+			self:Put(NumberStr(g.score), 90, 0, l.panelWidth - 90, kBig, 'right);
+			x := 0; y := 26;
+			end;
+		foreach t in g.goals do
+			begin
+			:CopyBits(kMinis[t.kind], x, y, modeCopy);
+			self:Put(if t.left > 0 then NumberStr(t.left) else "ok", x + 26, y + 4, 26, kMid, 'left);
+			x := x + (if l.wide then 50 else 54);
+			end;
+		if l.wide then
+			begin
+			:CopyBits(kArrows[g.wind], 0, 88, modeCopy);
+			self:Put("Wind:" && kWinds[g.wind], 30, 92, 118, kMid, 'left);
+			end
+		else begin
+			:CopyBits(kArrows[g.wind], 172, y, modeCopy);
+			self:Put(NumberStr(g.swaps) && "swaps", 200, y + 4, l.panelWidth - 200, kMid, 'right);
+			end;
+		end });
+
+DefConst('kMessageTemplate, {
+	_proto: protoStaticText,
+	preAllocatedContext: 'message,
+	viewFlags: vVisible + vReadOnly,
+	viewFormat: vfFillWhite,
+	viewFont: kSmall,
+	viewJustify: vjCenterH,
+	viewBounds: {left: 0, top: 0, right: 10, bottom: 10},
+	text: "",
+	viewSetupFormScript: func()
+		begin
+		local l := base.layout;
+		self.viewBounds := RelBounds(l.panelLeft, l.messageTop, l.panelWidth, l.messageHeight);
+		end });
+
+// Buttons lie in a row (portrait) or a column of pairs (landscape).
+DefConst('kButton, {
+	_proto: protoTextButton,
+	place: 0,
+	viewBounds: {left: 0, top: 0, right: 60, bottom: 18},
+	viewSetupFormScript: func()
+		begin
+		local l := base.layout;
+		self.viewBounds := if l.wide
+			then RelBounds(l.panelLeft + (place mod 2) * 78, l.buttonTop + (place div 2) * 26, 72, 18)
+			else RelBounds(16 + place * 66, l.buttonTop, 60, 18);
+		end });
+
+DefConst('kGustTemplate, {
+	_proto: kButton,
+	preAllocatedContext: 'gustButton,
+	text: "Gust 0",
+	place: 0,
+	buttonClickScript: func() base:SetAiming(not base.aiming) });
+
+// ---------------------------------------------------------------- the cover
+
+DefConst('kCoverTemplate, {
+	viewClass: clView,
+	preAllocatedContext: 'cover,
+	viewFlags: vFloating + vClickable,
+	viewFormat: vfFillWhite + vfFrameBlack + vfPen(2) + vfRound(6),
+	viewBounds: {left: 0, top: 0, right: 296, bottom: 262},
+	viewJustify: vjParentCenterH + vjParentCenterV,
+	heading: "",
+	viewClickScript: func(unit) true,
+	viewDrawScript: func()
+		begin
+		local y := 142;
+		:CopyBits(kCover, 8, 6, modeCopy);
+		:DrawShape(MakeText("Windfall", 130, 8, 288, 32), {font: kBig, justification: 'right});
+		foreach s in [heading,
+			"Swap neighbours to line up three or more.",
+			"Fill the baskets before the swaps run out.",
+			"Pieces fall the way the wind blows. A line of",
+			"four earns a gust, to clear a whole line."] do
+			begin
+			:DrawShape(MakeText(s, 8, y, 288, y + 16), {font: if y = 142 then kMid else kSmall, justification: 'center});
+			y := y + (if y = 142 then 18 else 13);
+			end;
+		end,
+	stepChildren: [
+		{	_proto: protoTextButton,
+			viewBounds: {left: 48, top: 236, right: 138, bottom: 254},
+			text: "New game",
+			buttonClickScript: func() base:NewGame() },
+		{	_proto: protoTextButton,
+			viewBounds: {left: 158, top: 236, right: 248, bottom: 254},
+			text: "Continue",
+			buttonClickScript: func()
+				if base.game.playing then base.cover:Close() else base:NewGame() }
+	] });
+
+// ---------------------------------------------------------------- the application
+
+{
+	viewClass: clView,
+	viewFlags: vApplication + vClickable,
+	declareSelf: 'base,
+	appSymbol: kSym,
+	viewFormat: vfFillWhite,
+	viewBounds: {left: 0, top: 0, right: 320, bottom: 434},
+	boardView: nil, panel: nil, message: nil, gustButton: nil, cover: nil,
+	game: nil, layout: nil, best: 0, sound: true, aiming: nil,
+	stepAllocateContext: ['boardView, kBoardTemplate, 'panel, kPanelTemplate, 'message, kMessageTemplate,
+		'gustButton, kGustTemplate, 'cover, kCoverTemplate],
+
+	stepChildren: [
+		kBoardTemplate,
+		kPanelTemplate,
+		kMessageTemplate,
+		kGustTemplate,
+		{	_proto: kButton, text: "Hint", place: 1,
+			buttonClickScript: func() base.boardView:Hint() },
+		{	_proto: kButton, text: "Sound", place: 2,
+			viewSetupDoneScript: func() SetValue(self, 'text, if base.sound then "Sound on" else "Quiet"),
+			buttonClickScript: func()
+				begin
+				base.sound := not base.sound;
+				SetValue(self, 'text, if base.sound then "Sound on" else "Quiet");
+				end },
+		{	_proto: kButton, text: "Menu", place: 3,
+			buttonClickScript: func()
+				if not base.boardView.busy then base:ShowCover("Best score:" && NumberStr(base.best)) },
+		{	_proto: protoLargeCloseBox,
+			viewJustify: vjParentRightH + vjParentBottomV,
+			viewBounds: {left: -22, top: -22, right: -4, bottom: -4} },
+		kCoverTemplate
+	],
+
+	viewSetupFormScript: func()
+		begin
+		local p := GetAppParams();
+		self.viewBounds := RelBounds(p.appAreaLeft, p.appAreaTop, p.appAreaWidth, p.appAreaHeight);
+		self:Arrange(p.appAreaWidth, p.appAreaHeight);
+		self.aiming := nil;
+		SetRandomSeed(Ticks());
+		if not game then
+			begin
+			local saved := GetUserConfig(kSym);
+			self.best := 0; self.sound := true;
+			if saved then
+				begin
+				self.best := saved.best; self.sound := saved.sound;
+				if saved.game then self.game := DeepClone(saved.game);
+				end;
+			if not game then self.game := self:FreshGame();
+			end;
+		end,
+
+	viewDrawScript: func()
+		begin
+		local l := layout, n := l.cell * 8 + 4;
+		:DrawShape(MakeRoundRect(l.boardLeft - 4, l.boardTop - 4, l.boardLeft + n, l.boardTop + n, 12), {fillPattern: vfNone});
+		end,
+
+	Arrange: func(w, h)
+		self.layout := if h >= 400
+			then {wide: nil, cell: 36, boardLeft: (w - 288) div 2, boardTop: 62,
+				panelLeft: (w - 288) div 2, panelTop: 6, panelWidth: 288, panelHeight: 52,
+				messageTop: 356, messageHeight: 26, buttonTop: 390}
+			else {wide: true, cell: 32, boardLeft: 8, boardTop: (h - 256) div 2,
+				panelLeft: 276, panelTop: 10, panelWidth: w - 284, panelHeight: 116,
+				messageTop: 134, messageHeight: 40, buttonTop: 186},
+
+	viewSetupDoneScript: func()
+		begin
+		if game.fresh then
+			begin
+			game.fresh := nil;
+			boardView:Shuffle();
+			boardView:Dirty();
+			end;
+		self:UpdatePanel();
+		self:ShowCover(if best > 0 then "Best score:" && NumberStr(best) else "Welcome to the orchard!");
+		end,
+
+	ReorientToScreen: ROM_DefRotateFunc,
+
+	viewQuitScript: func()
+		begin
+		self:Save();
+		self.game := nil;
+		end,
+
+	Save: func()
+		// a turn that is still falling has gaps, which the next game would show
+		SetUserConfig(kSym, {best: best, sound: sound,
+			game: if game and game.playing and not boardView.busy then DeepClone(game) else nil}),
+
+	// ---- games and levels
+
+	FreshGame: func()
+		begin
+		local g := {board: Array(64, 0), playing: true, fresh: true, level: 0, score: 0, swaps: 0, gusts: 1, kinds: 6, wind: 0, goals: []};
+		self:NextLevel(g);
+		g;
+		end,
+
+	NextLevel: func(g)
+		begin
+		g.level := g.level + 1;
+		g.kinds := if g.level > 3 then 7 else 6;
+		g.wind := (g.level - 1) mod 4;
+		g.swaps := if g.level < 7 then 18 + 2 * g.level else Max(26, 30 - (g.level - 6) div 2);
+		g.goals := [];
+		local used := Array(7, nil), k;
+		for n := 1 to 3 do
+			begin
+			repeat k := Random(0, g.kinds - 1) until not used[k];
+			used[k] := true;
+			AddArraySlot(g.goals, {kind: k, left: 8 + 2 * Min(g.level, 5)});
+			end;
+		end,
+
+	NewGame: func()
+		begin
+		self.game := self:FreshGame();
+		game.fresh := nil;
+		boardView.selected := nil;
+		boardView:Shuffle();
+		cover:Close();
+		self:SetAiming(nil);
+		self:UpdatePanel();
+		boardView:Dirty();
+		end,
+
+	TurnOver: func()
+		begin
+		local left := 0;
+		foreach t in game.goals do left := left + t.left;
+		if left = 0 then
+			begin
+			local bonus := game.swaps * 50;
+			game.score := game.score + bonus;
+			if game.gusts < 3 then game.gusts := game.gusts + 1;
+			self:NextLevel(game);
+			self:Noise('win, 0);
+			self:Say("Baskets full! Bonus" && NumberStr(bonus) & ". Now the wind blows" && kWinds[game.wind] & ".");
+			end
+		else if game.swaps <= 0 and game.gusts = 0 then
+			begin
+			game.playing := nil;
+			self:Noise('lose, 0);
+			local record := game.score > best;
+			if record then self.best := game.score;
+			self:ShowCover((if record then "A new best score:" else "Out of swaps. You scored") && NumberStr(game.score));
+			end
+		else if game.swaps <= 0 then self:Say("No swaps left, but you still have a gust.");
+		self:UpdatePanel();
+		end,
+
+	// ---- the rest of the screen
+
+	SetAiming: func(on)
+		begin
+		if on and (boardView.busy or game.gusts = 0) then
+			begin
+			self:Say("Line up four or more to earn a gust.");
+			return nil;
+			end;
+		self.aiming := on;
+		self:Say(if on then "Tap the board: the gust clears that line along the wind." else "");
+		self:UpdatePanel();
+		end,
+
+	Say: func(s) SetValue(message, 'text, s),
+
+	UpdatePanel: func()
+		begin
+		panel:Dirty();
+		SetValue(gustButton, 'text, if aiming then "Cancel" else "Gust" && NumberStr(game.gusts));
+		end,
+
+	ShowCover: func(s)
+		begin
+		cover.heading := s;
+		if Visible(cover) then cover:Dirty() else cover:Open();
+		end,
+
+	Noise: func(what, n)
+		if sound then
+			begin
+			local s := kSounds.(what);
+			PlaySound(if IsArray(s) then s[n] else s);
+			end
+}

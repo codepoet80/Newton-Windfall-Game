@@ -1,0 +1,29 @@
+// Build-time helpers for art.newtonscript: these run on the Mac, not the Newton.
+
+DefGlobalFn('JoinHex, func(rows, cls)
+	begin
+	local size := 0, at := 0;
+	foreach r in rows do size := size + StrLen(r) div 2;
+	local b := MakeBinary(size, cls);
+	foreach r in rows do
+		for i := 0 to StrLen(r) - 2 by 2 do
+			begin
+			local hi := Ord(r[i]) - 48, lo := Ord(r[i + 1]) - 48;
+			if hi > 9 then hi := hi - 7;
+			if lo > 9 then lo := lo - 7;
+			StuffByte(b, at, hi * 16 + lo);
+			at := at + 1;
+			end;
+	b;
+	end);
+
+// A 16-gray bitmap shape, as the Newton's MakeBitmap(w, h, {depth: 4}) makes it.
+DefGlobalFn('MakePicture, func(w, h, rows)
+	begin
+	local r := MakeBinary(8, 'boundsRect);
+	StuffWord(r, 0, 0); StuffWord(r, 2, 0); StuffWord(r, 4, h); StuffWord(r, 6, w);
+	{class: 'bitmap, bounds: r, data: JoinHex(rows, 'pixels)};
+	end);
+
+DefGlobalFn('MakeSound, func(rows)
+	{sndFrameType: 'simpleSound, samples: JoinHex(rows, 'samples), samplingRate: 11013.215, dataType: 1, compressionType: 0});
