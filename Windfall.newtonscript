@@ -612,8 +612,14 @@ DefConst('kCoverTemplate, {
 			buttonClickScript: func()
 				if not base.boardView.busy then base:ShowCover("Best score:" && NumberStr(base.best)) },
 		{	_proto: protoLargeCloseBox,
-			viewJustify: vjParentRightH + vjParentBottomV,
-			viewBounds: {left: -22, top: -22, right: -4, bottom: -4} },
+			viewJustify: vjParentRightH + vjParentBottomV + vjCenterH + vjCenterV,
+			// in line with the buttons (portrait) or in the corner (landscape)
+			viewSetupFormScript: func()
+				begin
+				local l := base.layout;
+				self.viewBounds := RelBounds(-22, if l.wide then -22 else l.buttonTop - l.high, 18, 18);
+				inherited:?viewSetupFormScript();
+				end },
 		kCoverTemplate
 	],
 
@@ -645,7 +651,7 @@ DefConst('kCoverTemplate, {
 
 	Arrange: func(w, h)
 		self.layout := if h >= 400
-			then {wide: nil, cell: 36, boardLeft: (w - 288) div 2, boardTop: 62,
+			then {wide: nil, high: h, cell: 36, boardLeft: (w - 288) div 2, boardTop: 62,
 				panelLeft: (w - 288) div 2, panelTop: 6, panelWidth: 288, panelHeight: 52,
 				messageTop: 356, messageHeight: 26, buttonTop: 390}
 			else {wide: true, cell: 32, boardLeft: 8, boardTop: (h - 256) div 2,
